@@ -1,0 +1,84 @@
+        -:    0:Source:src/collision_handling.c
+        -:    1:/* ============================================================================
+        -:    2: *  MODULE 4: COLLISION HANDLING MODULE
+        -:    3: *  File: collision_handling.c
+        -:    4: * ==========================================================================*/
+        -:    5:
+        -:    6:#include <stdio.h>
+        -:    7:#include "../include/collision_handling.h"
+        -:    8:
+        2:    9:void collision_print_stats(HashTable *ht) {
+        2:   10:    int longest_chain = 0;
+        2:   11:    int empty_buckets = 0;
+        2:   12:    int used_buckets = 0;
+        2:   13:    long total_chain_len = 0;
+        -:   14:
+      146:   15:    for (int i = 0; i < ht->capacity; i++) {
+      144:   16:        int chain_len = 0;
+      144:   17:        HashNode *node = ht->buckets[i];
+      194:   18:        while (node) { chain_len++; node = node->next; }
+      144:   19:        if (chain_len == 0) empty_buckets++;
+       50:   20:        else used_buckets++;
+      144:   21:        if (chain_len > longest_chain) longest_chain = chain_len;
+      144:   22:        total_chain_len += chain_len;
+        -:   23:    }
+        -:   24:
+        2:   25:    double load_factor = (double)ht->count / (double)ht->capacity;
+        2:   26:    double avg_chain = used_buckets ? (double)total_chain_len / used_buckets : 0.0;
+        4:   27:    double avg_probes = ht->total_lookups ?
+       2*:   28:        (double)ht->lookup_probes / (double)ht->total_lookups : 0.0;
+        -:   29:
+        2:   30:    printf("\n----------------------- HASH TABLE STATISTICS -----------------------\n");
+        2:   31:    printf("  Bucket capacity              : %d\n", ht->capacity);
+        2:   32:    printf("  Records stored                : %d\n", ht->count);
+        2:   33:    printf("  Load factor                   : %.3f\n", load_factor);
+        2:   34:    printf("  Empty buckets                  : %d (%.1f%%)\n",
+        2:   35:           empty_buckets, 100.0 * empty_buckets / ht->capacity);
+        2:   36:    printf("  Used buckets                   : %d\n", used_buckets);
+        2:   37:    printf("  Longest chain (worst case)     : %d\n", longest_chain);
+        2:   38:    printf("  Average chain length (used)    : %.3f\n", avg_chain);
+        2:   39:    printf("  Total insertions (lifetime)    : %ld\n", ht->total_insertions);
+        2:   40:    printf("  Total collisions (lifetime)    : %ld\n", ht->total_collisions);
+        2:   41:    printf("  Total lookups (lifetime)       : %ld\n", ht->total_lookups);
+        2:   42:    printf("  Average probes per lookup      : %.3f  (1.0 == perfect O(1))\n", avg_probes);
+        -:   43:
+        -:   44:    /* Educational diagnostic: djb2 vs FNV-1a spread on one sample key */
+       25:   45:    for (int i = 0; i < ht->capacity; i++) {
+       24:   46:        if (ht->buckets[i]) {
+        1:   47:            unsigned long h1 = djb2_hash(ht->buckets[i]->key);
+        1:   48:            unsigned long h2 = fnv1a_hash(ht->buckets[i]->key);
+        1:   49:            printf("  Sample key '%s': djb2=%lu  fnv1a=%lu\n",
+        1:   50:                   ht->buckets[i]->key, h1, h2);
+        1:   51:            break;
+        -:   52:        }
+        -:   53:    }
+        2:   54:    printf("-----------------------------------------------------------------------\n");
+        2:   55:}
+        -:   56:
+        2:   57:void collision_print_distribution(HashTable *ht, int max_buckets_to_show) {
+        2:   58:    int shown = ht->capacity < max_buckets_to_show ? ht->capacity : max_buckets_to_show;
+        2:   59:    printf("\n---------------- BUCKET DISTRIBUTION (first %d buckets) ----------------\n", shown);
+       14:   60:    for (int i = 0; i < shown; i++) {
+       12:   61:        int chain_len = 0;
+       12:   62:        HashNode *node = ht->buckets[i];
+       13:   63:        while (node) { chain_len++; node = node->next; }
+       12:   64:        printf("  [%3d] ", i);
+       13:   65:        for (int j = 0; j < chain_len && j < 40; j++) putchar('#');
+       12:   66:        printf("  (%d)\n", chain_len);
+        -:   67:    }
+        2:   68:    printf("-----------------------------------------------------------------------\n");
+        2:   69:}
+        -:   70:
+        4:   71:int collision_health_check(HashTable *ht) {
+        4:   72:    if (ht->count == 0) return 1;
+        3:   73:    int longest_chain = 0;
+     1411:   74:    for (int i = 0; i < ht->capacity; i++) {
+     1408:   75:        int chain_len = 0;
+     1408:   76:        HashNode *node = ht->buckets[i];
+     2058:   77:        while (node) { chain_len++; node = node->next; }
+     1408:   78:        if (chain_len > longest_chain) longest_chain = chain_len;
+        -:   79:    }
+        3:   80:    double load_factor = (double)ht->count / (double)ht->capacity;
+        -:   81:    /* Healthy chaining: nothing wildly out of proportion to the load factor */
+        3:   82:    return (longest_chain <= (int)(load_factor * 10) + 6);
+        -:   83:}

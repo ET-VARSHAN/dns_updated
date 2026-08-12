@@ -1,0 +1,122 @@
+        -:    0:Source:src/dns_types.c
+        -:    1:/* ============================================================================
+        -:    2: *  MODULE 2: DNS RECORD MANAGEMENT MODULE
+        -:    3: *  File: dns_types.c
+        -:    4: *
+        -:    5: *  Implements record-type parsing/formatting, DNSRecord construction, the
+        -:    6: *  CDN-style round-robin IP selector, and small shared string/time helpers
+        -:    7: *  used by every other module in the project.
+        -:    8: * ==========================================================================*/
+        -:    9:
+        -:   10:#define _POSIX_C_SOURCE 200809L
+        -:   11:#include <stdio.h>
+        -:   12:#include <stdlib.h>
+        -:   13:#include <string.h>
+        -:   14:#include <ctype.h>
+        -:   15:#include <sys/stat.h>
+        -:   16:#include <errno.h>
+        -:   17:#include "../include/dns_types.h"
+        -:   18:
+        -:   19:/* -------------------------- RECORD TYPE HELPERS -------------------------- */
+        -:   20:
+     7731:   21:const char *record_type_name(RecordType t) {
+     7731:   22:    switch (t) {
+     7709:   23:        case REC_A:       return "A";
+        4:   24:        case REC_AAAA:    return "AAAA";
+        4:   25:        case REC_CNAME:   return "CNAME";
+        7:   26:        case REC_MX:      return "MX";
+        3:   27:        case REC_NS:      return "NS";
+        2:   28:        case REC_TXT:     return "TXT";
+        1:   29:        case REC_UNKNOWN: return "UNKNOWN";
+        1:   30:        default:          return "UNKNOWN";
+        -:   31:    }
+        -:   32:}
+        -:   33:
+       10:   34:RecordType parse_record_type(const char *s) {
+        -:   35:    char buf[MAX_RECORD_TYPE_LEN];
+       10:   36:    strncpy(buf, s, MAX_RECORD_TYPE_LEN - 1);
+       10:   37:    buf[MAX_RECORD_TYPE_LEN - 1] = '\0';
+       39:   38:    for (char *p = buf; *p; p++) *p = (char)toupper((unsigned char)*p);
+        -:   39:
+       10:   40:    if (strcmp(buf, "A") == 0)     return REC_A;
+        8:   41:    if (strcmp(buf, "AAAA") == 0)  return REC_AAAA;
+        6:   42:    if (strcmp(buf, "CNAME") == 0) return REC_CNAME;
+        5:   43:    if (strcmp(buf, "MX") == 0)    return REC_MX;
+        3:   44:    if (strcmp(buf, "NS") == 0)    return REC_NS;
+        2:   45:    if (strcmp(buf, "TXT") == 0)   return REC_TXT;
+        1:   46:    return REC_UNKNOWN;
+        -:   47:}
+        -:   48:
+        -:   49:/* ------------------------------ RECORD BUILD ------------------------------ */
+        -:   50:
+     2699:   51:DNSRecord make_record(RecordType type, unsigned int ttl,
+        -:   52:                       const char *ip1, const char *ip2,
+        -:   53:                       const char *ip3, const char *ip4) {
+        -:   54:    DNSRecord r;
+     2699:   55:    memset(&r, 0, sizeof(DNSRecord));
+     2699:   56:    r.type = type;
+     2699:   57:    r.ttl = ttl;
+     2699:   58:    r.ip_count = 0;
+     2699:   59:    r.next_rr_index = 0;
+        -:   60:
+     2699:   61:    const char *ips[MAX_IPS_PER_DOMAIN] = { ip1, ip2, ip3, ip4 };
+    13495:   62:    for (int i = 0; i < MAX_IPS_PER_DOMAIN; i++) {
+    10796:   63:        if (ips[i] && strlen(ips[i]) > 0) {
+     2709:   64:            strncpy(r.ips[r.ip_count], ips[i], MAX_IP_LEN - 1);
+     2709:   65:            r.ip_count++;
+        -:   66:        }
+        -:   67:    }
+     2699:   68:    return r;
+        -:   69:}
+        -:   70:
+        -:   71:/* Round-robin CDN-style IP selection - each successive resolution for the
+        -:   72: * same multi-IP domain returns the next address in rotation, mimicking how
+        -:   73: * CDNs load-balance traffic across edge nodes.                             */
+       20:   74:const char *record_next_ip(DNSRecord *record) {
+       20:   75:    if (record->ip_count == 0) return "N/A";
+       19:   76:    const char *ip = record->ips[record->next_rr_index];
+       19:   77:    record->next_rr_index = (record->next_rr_index + 1) % record->ip_count;
+       19:   78:    return ip;
+        -:   79:}
+        -:   80:
+        -:   81:/* --------------------------------- UTILS ---------------------------------- */
+        -:   82:
+    14518:   83:void to_lowercase(char *s) {
+   267009:   84:    for (; *s; ++s) *s = (char)tolower((unsigned char)*s);
+    14518:   85:}
+        -:   86:
+        -:   87:// cppcheck-suppress staticFunction
+        2:   88:void trim_newline(char *s) {
+        2:   89:    size_t len = strlen(s);
+        6:   90:    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' || s[len - 1] == ' ')) {
+        4:   91:        s[--len] = '\0';
+        -:   92:    }
+        2:   93:}
+        -:   94:
+        2:   95:void safe_read_line(char *buf, int max_len) {
+        2:   96:    if (fgets(buf, max_len, stdin) == NULL) {
+        1:   97:        buf[0] = '\0';
+        1:   98:        return;
+        -:   99:    }
+        1:  100:    trim_newline(buf);
+        -:  101:}
+        -:  102:
+       10:  103:double elapsed_ms_between(struct timespec start, struct timespec end) {
+       10:  104:    double s = (double)(end.tv_sec - start.tv_sec) * 1000.0;
+       10:  105:    double n = (double)(end.tv_nsec - start.tv_nsec) / 1e6;
+       10:  106:    return s + n;
+        -:  107:}
+        -:  108:
+        1:  109:void ensure_data_dir(void) {
+       1*:  110:    if (mkdir(DATA_DIR, 0755) != 0 && errno != EEXIST) {
+    #####:  111:        fprintf(stderr, "[warning] could not create '%s' directory: %s\n",
+    #####:  112:                DATA_DIR, strerror(errno));
+        -:  113:    }
+        1:  114:}
+        -:  115:
+        1:  116:void current_timestamp(char *buf, int buf_len) {
+        1:  117:    time_t now = time(NULL);
+        -:  118:    struct tm tm_info_buf;
+        1:  119:    struct tm *tm_info = localtime_r(&now, &tm_info_buf);
+        1:  120:    strftime(buf, (size_t)buf_len, "%Y-%m-%d %H:%M:%S", tm_info);
+        1:  121:}

@@ -1,0 +1,215 @@
+        -:    0:Source:src/dns_cache.c
+        -:    1:/* ============================================================================
+        -:    2: *  MODULE 5: DNS CACHE MODULE
+        -:    3: *  File: dns_cache.c
+        -:    4: * ==========================================================================*/
+        -:    5:
+        -:    6:#include <stdio.h>
+        -:    7:#include <stdlib.h>
+        -:    8:#include <string.h>
+        -:    9:#include <pthread.h>
+        -:   10:#include "../include/dns_cache.h"
+        -:   11:#include "../include/hash_table.h"   /* for djb2_hash */
+        -:   12:#include "../include/logger.h"
+        -:   13:
+        -:   14:/* ------------------------------ THREAD SAFETY ------------------------------
+        -:   15: *  A single process-wide mutex guards every DNSCache instance. Unlike the
+        -:   16: *  hash table, none of the cache's public functions call back into each
+        -:   17: *  other, so a plain (non-recursive) mutex is sufficient here.
+        -:   18: * ---------------------------------------------------------------------------*/
+        -:   19:static pthread_mutex_t g_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+        -:   20:
+        -:   21:/* --------------------------- CREATE / DESTROY ------------------------------ */
+        -:   22:
+       16:   23:DNSCache *cache_create(int capacity) {
+       16:   24:    DNSCache *c = (DNSCache *)malloc(sizeof(DNSCache));
+      16*:   25:    if (!c) { fprintf(stderr, "FATAL: out of memory creating cache\n"); exit(1); }
+      272:   26:    for (int i = 0; i < CACHE_HASH_BUCKETS; i++) c->hash_buckets[i] = NULL;
+       16:   27:    c->lru_head = c->lru_tail = NULL;
+       16:   28:    c->size = 0;
+       16:   29:    c->capacity = capacity;
+       16:   30:    c->hits = c->misses = c->evictions = c->expirations = 0;
+       16:   31:    return c;
+        -:   32:}
+        -:   33:
+       16:   34:void cache_free(DNSCache *c) {
+       16:   35:    CacheNode *node = c->lru_head;
+       52:   36:    while (node) {
+       36:   37:        CacheNode *next = node->next;
+       36:   38:        free(node);
+       36:   39:        node = next;
+        -:   40:    }
+       16:   41:    free(c);
+       16:   42:}
+        -:   43:
+        -:   44:/* ------------------------------ INTERNAL HELPERS --------------------------- */
+        -:   45:
+     5928:   46:static int cache_hash_index(const char *key) {
+     5928:   47:    return (int)(djb2_hash(key) % (unsigned long)CACHE_HASH_BUCKETS);
+        -:   48:}
+        -:   49:
+     1909:   50:static void cache_hash_remove(DNSCache *c, CacheNode *target) {
+     1909:   51:    int idx = cache_hash_index(target->domain);
+     1909:   52:    CacheNode *cur = c->hash_buckets[idx];
+     1909:   53:    CacheNode *prev = NULL;
+     2417:   54:    while (cur) {
+     2417:   55:        if (cur == target) {
+     1909:   56:            if (prev) prev->hash_next = cur->hash_next;
+     1470:   57:            else c->hash_buckets[idx] = cur->hash_next;
+     1909:   58:            return;
+        -:   59:        }
+      508:   60:        prev = cur;
+      508:   61:        cur = cur->hash_next;
+        -:   62:    }
+        -:   63:}
+        -:   64:
+     2802:   65:static void lru_detach(DNSCache *c, CacheNode *node) {
+     2802:   66:    if (node->prev) node->prev->next = node->next;
+      803:   67:    else c->lru_head = node->next;
+     2802:   68:    if (node->next) node->next->prev = node->prev;
+     1937:   69:    else c->lru_tail = node->prev;
+     2802:   70:    node->prev = node->next = NULL;
+     2802:   71:}
+        -:   72:
+     2838:   73:static void lru_push_front(DNSCache *c, CacheNode *node) {
+     2838:   74:    node->prev = NULL;
+     2838:   75:    node->next = c->lru_head;
+     2838:   76:    if (c->lru_head) c->lru_head->prev = node;
+     2838:   77:    c->lru_head = node;
+     2838:   78:    if (!c->lru_tail) c->lru_tail = node;
+     2838:   79:}
+        -:   80:
+     1909:   81:static void cache_free_node(DNSCache *c, CacheNode *node) {
+     1909:   82:    cache_hash_remove(c, node);
+     1909:   83:    lru_detach(c, node);
+     1909:   84:    free(node);
+     1909:   85:    c->size--;
+     1909:   86:}
+        -:   87:
+     1906:   88:static void cache_evict_lru(DNSCache *c) {
+    1906*:   89:    if (!c->lru_tail) return;
+     1906:   90:    CacheNode *victim = c->lru_tail;
+     1906:   91:    log_message(LOG_INFO, "Evicting LRU cache entry '%s'", victim->domain);
+     1906:   92:    cache_free_node(c, victim);
+     1906:   93:    c->evictions++;
+        -:   94:}
+        -:   95:
+      858:   96:static int cache_is_expired(CacheNode *node, time_t now) {
+      858:   97:    return (now - node->inserted_at) >= (time_t)node->ttl;
+        -:   98:}
+        -:   99:
+        -:  100:/* --------------------------------- PUT ------------------------------------- */
+        -:  101:
+     1984:  102:void cache_put(DNSCache *c, const char *domain, DNSRecord record, unsigned int ttl) {
+     1984:  103:    pthread_mutex_lock(&g_cache_mutex);
+     1984:  104:    int idx = cache_hash_index(domain);
+     1984:  105:    CacheNode *cur = c->hash_buckets[idx];
+     2603:  106:    while (cur) {
+      658:  107:        if (strcmp(cur->domain, domain) == 0) {
+       39:  108:            cur->record = record;
+       39:  109:            cur->ttl = ttl;
+       39:  110:            cur->inserted_at = time(NULL);
+       39:  111:            lru_detach(c, cur);
+       39:  112:            lru_push_front(c, cur);
+       39:  113:            pthread_mutex_unlock(&g_cache_mutex);
+       39:  114:            return;
+        -:  115:        }
+      619:  116:        cur = cur->hash_next;
+        -:  117:    }
+        -:  118:
+     1945:  119:    if (c->size >= c->capacity) {
+     1906:  120:        cache_evict_lru(c);
+        -:  121:    }
+        -:  122:
+     1945:  123:    CacheNode *node = (CacheNode *)malloc(sizeof(CacheNode));
+    1945*:  124:    if (!node) { fprintf(stderr, "FATAL: out of memory creating cache node\n"); exit(1); }
+     1945:  125:    strncpy(node->domain, domain, MAX_DOMAIN_LEN - 1);
+     1945:  126:    node->domain[MAX_DOMAIN_LEN - 1] = '\0';
+     1945:  127:    node->record = record;
+     1945:  128:    node->ttl = ttl;
+     1945:  129:    node->inserted_at = time(NULL);
+     1945:  130:    node->prev = node->next = NULL;
+        -:  131:
+     1945:  132:    node->hash_next = c->hash_buckets[idx];
+     1945:  133:    c->hash_buckets[idx] = node;
+        -:  134:
+     1945:  135:    lru_push_front(c, node);
+     1945:  136:    c->size++;
+     1945:  137:    log_message(LOG_DEBUG, "Cached '%s' with TTL %us", domain, ttl);
+     1945:  138:    pthread_mutex_unlock(&g_cache_mutex);
+        -:  139:}
+        -:  140:
+        -:  141:/* --------------------------------- GET -------------------------------------
+        -:  142: * Returns pointer to record if present and not expired, else NULL.
+        -:  143: * A cache hit promotes the entry to the front of the LRU list.            */
+        -:  144:
+     2035:  145:DNSRecord *cache_get(DNSCache *c, const char *domain) {
+     2035:  146:    pthread_mutex_lock(&g_cache_mutex);
+     2035:  147:    int idx = cache_hash_index(domain);
+     2035:  148:    CacheNode *cur = c->hash_buckets[idx];
+     2035:  149:    time_t now = time(NULL);
+        -:  150:
+     2625:  151:    while (cur) {
+     1446:  152:        if (strcmp(cur->domain, domain) == 0) {
+      856:  153:            if (cache_is_expired(cur, now)) {
+        2:  154:                c->expirations++;
+        2:  155:                log_message(LOG_DEBUG, "Cache entry '%s' expired", domain);
+        2:  156:                cache_free_node(c, cur);
+        2:  157:                c->misses++;
+        2:  158:                pthread_mutex_unlock(&g_cache_mutex);
+        2:  159:                return NULL;
+        -:  160:            }
+      854:  161:            lru_detach(c, cur);
+      854:  162:            lru_push_front(c, cur);
+      854:  163:            c->hits++;
+      854:  164:            pthread_mutex_unlock(&g_cache_mutex);
+      854:  165:            return &cur->record;
+        -:  166:        }
+      590:  167:        cur = cur->hash_next;
+        -:  168:    }
+     1179:  169:    c->misses++;
+     1179:  170:    pthread_mutex_unlock(&g_cache_mutex);
+     1179:  171:    return NULL;
+        -:  172:}
+        -:  173:
+        -:  174:/* Periodic sweep to purge expired entries proactively (a real resolver
+        -:  175: * would run this on a timer / background thread).                         */
+        1:  176:void cache_purge_expired(DNSCache *c) {
+        1:  177:    pthread_mutex_lock(&g_cache_mutex);
+        1:  178:    time_t now = time(NULL);
+        1:  179:    CacheNode *node = c->lru_head;
+        2:  180:    while (node) {
+        1:  181:        CacheNode *next = node->next;
+        1:  182:        if (cache_is_expired(node, now)) {
+        1:  183:            c->expirations++;
+        1:  184:            cache_free_node(c, node);
+        -:  185:        }
+        1:  186:        node = next;
+        -:  187:    }
+        1:  188:    log_message(LOG_INFO, "Cache purge complete");
+        1:  189:    pthread_mutex_unlock(&g_cache_mutex);
+        1:  190:}
+        -:  191:
+        2:  192:void cache_print(DNSCache *c) {
+        2:  193:    pthread_mutex_lock(&g_cache_mutex);
+        2:  194:    time_t now = time(NULL);
+        2:  195:    printf("\n------------------------- RESOLVER CACHE (LRU) -------------------------\n");
+        2:  196:    printf("  %-28s %-6s %-8s %-8s\n", "Domain", "Type", "TTL(s)", "Age(s)");
+        2:  197:    CacheNode *node = c->lru_head;
+        2:  198:    if (!node) printf("  (cache is empty)\n");
+        3:  199:    while (node) {
+        1:  200:        long age = (long)(now - node->inserted_at);
+       1*:  201:        printf("  %-28s %-6s %-8u %-8ld %s\n",
+        1:  202:               node->domain, record_type_name(node->record.type),
+        1:  203:               node->ttl, age, cache_is_expired(node, now) ? "[EXPIRED]" : "");
+        1:  204:        node = node->next;
+        -:  205:    }
+        2:  206:    printf("  Capacity: %d/%d | Hits: %ld | Misses: %ld | Evictions: %ld | "
+        -:  207:           "Expired: %ld\n", c->size, c->capacity, c->hits, c->misses,
+        -:  208:           c->evictions, c->expirations);
+        2:  209:    double total = (double)(c->hits + c->misses);
+       2*:  210:    double ratio = total > 0 ? (100.0 * (double)c->hits / total) : 0.0;
+        2:  211:    printf("  Cache hit ratio: %.2f%%\n", ratio);
+        2:  212:    printf("-------------------------------------------------------------------------\n");
+        2:  213:    pthread_mutex_unlock(&g_cache_mutex);
+        2:  214:}

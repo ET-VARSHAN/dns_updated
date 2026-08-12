@@ -1,0 +1,14 @@
+DNS Resolution System - Session Report
+Generated: 2026-08-12 17:27:44
+----------------------------------------------------------
+Zone records stored        : 67
+Hash table buckets         : 128
+Total insertions (session) : 67
+Total lookups (session)    : 186
+Total collisions (session) : 7
+Resolver cache hits        : 30
+Resolver cache misses      : 185
+Resolver cache hit ratio   : 13.95%
+Zone/IP data file          : data/dns_records_data.txt
+Detailed log file          : data/dns_system.log
+----------------------------------------------------------

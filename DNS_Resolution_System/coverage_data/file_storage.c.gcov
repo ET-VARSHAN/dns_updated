@@ -1,0 +1,90 @@
+        -:    0:Source:src/file_storage.c
+        -:    1:/* ============================================================================
+        -:    2: *  MODULE 6: FILE STORAGE MODULE
+        -:    3: *  File: file_storage.c
+        -:    4: * ==========================================================================*/
+        -:    5:
+        -:    6:#include <stdio.h>
+        -:    7:#include <stdlib.h>
+        -:    8:#include <string.h>
+        -:    9:#include "../include/file_storage.h"
+        -:   10:#include "../include/logger.h"
+        -:   11:
+        1:   12:int file_storage_save(HashTable *ht, const char *filename) {
+        1:   13:    FILE *fp = fopen(filename, "w");
+        1:   14:    if (!fp) {
+    #####:   15:        log_message(LOG_ERROR, "Could not open '%s' for writing", filename);
+    #####:   16:        return -1;
+        -:   17:    }
+        -:   18:
+        1:   19:    fprintf(fp, "# domain,type,ttl,ip1,ip2,ip3,ip4\n");
+        1:   20:    int written = 0;
+       17:   21:    for (int i = 0; i < ht->capacity; i++) {
+       16:   22:        HashNode *node = ht->buckets[i];
+       19:   23:        while (node) {
+        3:   24:            DNSRecord *r = &node->record;
+        3:   25:            fprintf(fp, "%s,%s,%u", node->key, record_type_name(r->type), r->ttl);
+        6:   26:            for (int j = 0; j < r->ip_count; j++) fprintf(fp, ",%s", r->ips[j]);
+       12:   27:            for (int j = r->ip_count; j < MAX_IPS_PER_DOMAIN; j++) fprintf(fp, ",");
+        3:   28:            fprintf(fp, "\n");
+        3:   29:            written++;
+        3:   30:            node = node->next;
+        -:   31:        }
+        -:   32:    }
+        -:   33:
+        1:   34:    fclose(fp);
+        1:   35:    log_message(LOG_INFO, "Saved %d records to '%s'", written, filename);
+        1:   36:    return written;
+        -:   37:}
+        -:   38:
+        -:   39:/* Simple CSV field splitter - not fully RFC 4180 compliant (no quoted
+        -:   40: * fields with embedded commas), which is fine for domain/IP style data. */
+        3:   41:static int split_csv(char *line, char *fields[], int max_fields) {
+        3:   42:    int count = 0;
+        3:   43:    char *tok = strtok(line, ",");
+       15:   44:    while (tok && count < max_fields) {
+       12:   45:        fields[count++] = tok;
+       12:   46:        tok = strtok(NULL, ",");
+        -:   47:    }
+        3:   48:    return count;
+        -:   49:}
+        -:   50:
+        1:   51:int file_storage_load(HashTable **ht_ptr, const char *filename) {
+        1:   52:    FILE *fp = fopen(filename, "r");
+        1:   53:    if (!fp) {
+    #####:   54:        log_message(LOG_WARN, "Could not open '%s' for reading", filename);
+    #####:   55:        return -1;
+        -:   56:    }
+        -:   57:
+        -:   58:    char line[512];
+        1:   59:    int loaded = 0;
+        -:   60:
+        5:   61:    while (fgets(line, sizeof(line), fp)) {
+        -:   62:        /* strip newline */
+        4:   63:        size_t len = strlen(line);
+        8:   64:        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+        4:   65:            line[--len] = '\0';
+        -:   66:        }
+        4:   67:        if (len == 0 || line[0] == '#') continue; /* skip blanks/comments */
+        -:   68:
+        3:   69:        char *fields[7] = {0};
+        3:   70:        int n = split_csv(line, fields, 7);
+       3*:   71:        if (n < 3) continue; /* malformed row - skip */
+        -:   72:
+        3:   73:        const char *domain = fields[0];
+        3:   74:        RecordType type = parse_record_type(fields[1]);
+        3:   75:        unsigned int ttl = (unsigned int)atoi(fields[2]);
+       3*:   76:        const char *ip1 = n > 3 && fields[3][0] ? fields[3] : NULL;
+       3*:   77:        const char *ip2 = n > 4 && fields[4][0] ? fields[4] : NULL;
+       3*:   78:        const char *ip3 = n > 5 && fields[5][0] ? fields[5] : NULL;
+       3*:   79:        const char *ip4 = n > 6 && fields[6][0] ? fields[6] : NULL;
+        -:   80:
+        3:   81:        DNSRecord r = make_record(type, ttl, ip1, ip2, ip3, ip4);
+        3:   82:        ht_insert(ht_ptr, domain, r, 1);
+        3:   83:        loaded++;
+        -:   84:    }
+        -:   85:
+        1:   86:    fclose(fp);
+        1:   87:    log_message(LOG_INFO, "Loaded %d records from '%s'", loaded, filename);
+        1:   88:    return loaded;
+        -:   89:}

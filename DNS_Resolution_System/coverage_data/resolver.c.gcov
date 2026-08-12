@@ -1,0 +1,206 @@
+        -:    0:Source:src/resolver.c
+        -:    1:/* ============================================================================
+        -:    2: *  MODULE 10: DEPLOYMENT & PROJECT CLOSURE MODULE
+        -:    3: *  File: resolver.c
+        -:    4: * ==========================================================================*/
+        -:    5:
+        -:    6:#include <stdio.h>
+        -:    7:#include <stdlib.h>
+        -:    8:#include <string.h>
+        -:    9:#include <time.h>
+        -:   10:#include "../include/resolver.h"
+        -:   11:#include "../include/logger.h"
+        -:   12:
+        -:   13:/* Simulated upstream infrastructure - mirrors real-world DNS: root
+        -:   14: * servers, TLD servers, and public resolvers like BIND / Google DNS /
+        -:   15: * Cloudflare DNS.                                                         */
+        -:   16:typedef struct UpstreamServer {
+        -:   17:    const char *name;
+        -:   18:    const char *ip;
+        -:   19:    int simulated_latency_ms;
+        -:   20:} UpstreamServer;
+        -:   21:
+        -:   22:static UpstreamServer g_upstream_servers[] = {
+        -:   23:    { "Root Server (a.root-servers.net)",      "198.41.0.4",   40 },
+        -:   24:    { "TLD Server (.com/.net)",                  "192.5.6.30",   25 },
+        -:   25:    { "BIND Authoritative Server",               "10.0.0.53",    12 },
+        -:   26:    { "Google Public DNS",                       "8.8.8.8",      15 },
+        -:   27:    { "Cloudflare DNS",                          "1.1.1.1",      10 }
+        -:   28:};
+        -:   29:#define NUM_UPSTREAM_SERVERS (int)(sizeof(g_upstream_servers)/sizeof(UpstreamServer))
+        -:   30:
+        1:   31:static void simulate_recursive_walk(void) {
+        1:   32:    printf("\n   Performing recursive resolution walk (cache miss)...\n");
+        6:   33:    for (int i = 0; i < NUM_UPSTREAM_SERVERS; i++) {
+        5:   34:        printf("     -> Querying %-38s (%s) ... %dms\n",
+        -:   35:               g_upstream_servers[i].name,
+        -:   36:               g_upstream_servers[i].ip,
+        -:   37:               g_upstream_servers[i].simulated_latency_ms);
+        -:   38:    }
+        1:   39:}
+        -:   40:
+       18:   41:void resolve_domain(HashTable **ht, DNSCache *cache, const char *domain_in, int verbose) {
+       18:   42:    HashTable *table = *ht;
+        -:   43:    char domain[MAX_DOMAIN_LEN];
+       18:   44:    strncpy(domain, domain_in, MAX_DOMAIN_LEN - 1);
+       18:   45:    domain[MAX_DOMAIN_LEN - 1] = '\0';
+       18:   46:    to_lowercase(domain);
+        -:   47:
+        -:   48:    struct timespec t_start, t_end;
+       18:   49:    clock_gettime(CLOCK_MONOTONIC, &t_start);
+        -:   50:
+       18:   51:    DNSRecord *cached = cache_get(cache, domain);
+       18:   52:    if (cached) {
+        5:   53:        clock_gettime(CLOCK_MONOTONIC, &t_end);
+        5:   54:        printf("\n[CACHE HIT] %s\n", domain);
+        5:   55:        printf("   Type: %-6s  Resolved IP: %-16s  TTL: %us\n",
+        -:   56:               record_type_name(cached->type), record_next_ip(cached), cached->ttl);
+        5:   57:        if (verbose)
+        1:   58:            printf("   Lookup time: %.4f ms (served from resolver cache)\n",
+        -:   59:                   elapsed_ms_between(t_start, t_end));
+        5:   60:        log_message(LOG_INFO, "Resolved '%s' via CACHE HIT", domain);
+        8:   61:        return;
+        -:   62:    }
+        -:   63:
+       13:   64:    int probes = 0;
+       13:   65:    DNSRecord *record = ht_lookup(table, domain, &probes);
+       13:   66:    if (!record) {
+        3:   67:        if (verbose) simulate_recursive_walk();
+        3:   68:        clock_gettime(CLOCK_MONOTONIC, &t_end);
+        3:   69:        printf("\n[NXDOMAIN] '%s' could not be resolved (not found in any zone).\n", domain);
+        3:   70:        if (verbose)
+        1:   71:            printf("   Total resolution time: %.4f ms\n", elapsed_ms_between(t_start, t_end));
+        3:   72:        log_message(LOG_WARN, "NXDOMAIN for '%s'", domain);
+        3:   73:        return;
+        -:   74:    }
+        -:   75:
+        -:   76:    /* Follow a single-level CNAME chain if present (simplified) */
+       10:   77:    DNSRecord resolved = *record;
+       10:   78:    if (resolved.type == REC_CNAME && resolved.ip_count > 0) {
+        2:   79:        DNSRecord *target = ht_lookup(table, resolved.ips[0], NULL);
+        2:   80:        if (target) {
+        2:   81:            printf("\n[CNAME] %s -> %s\n", domain, resolved.ips[0]);
+        2:   82:            resolved = *target;
+        -:   83:        }
+        -:   84:    }
+        -:   85:
+      10*:   86:    cache_put(cache, domain, resolved, resolved.ttl > 0 ? resolved.ttl : DEFAULT_TTL_SECONDS);
+        -:   87:
+       10:   88:    clock_gettime(CLOCK_MONOTONIC, &t_end);
+       10:   89:    printf("\n[CACHE MISS -> RESOLVED] %s\n", domain);
+       10:   90:    printf("   Type: %-6s  Resolved IP: %-16s  TTL: %us  (hash probes: %d)\n",
+        -:   91:           record_type_name(resolved.type), record_next_ip(&resolved), resolved.ttl, probes);
+       10:   92:    if (verbose)
+        1:   93:        printf("   Total resolution time: %.4f ms (authoritative table + cache insert)\n",
+        -:   94:               elapsed_ms_between(t_start, t_end));
+       10:   95:    log_message(LOG_INFO, "Resolved '%s' via authoritative table (probes=%d)", domain, probes);
+        -:   96:}
+        -:   97:
+        1:   98:void seed_records(HashTable **ht) {
+        1:   99:    ht_insert(ht, "google.com",      make_record(REC_A, 300, "142.250.64.78", "142.250.64.110", NULL, NULL), 1);
+        1:  100:    ht_insert(ht, "www.google.com",  make_record(REC_CNAME, 300, "google.com", NULL, NULL, NULL), 1);
+        1:  101:    ht_insert(ht, "cloudflare.com",  make_record(REC_A, 300, "104.16.132.229", "104.16.133.229", NULL, NULL), 1);
+        1:  102:    ht_insert(ht, "github.com",      make_record(REC_A, 600, "140.82.112.3", NULL, NULL, NULL), 1);
+        1:  103:    ht_insert(ht, "anthropic.com",   make_record(REC_A, 600, "104.18.10.234", "104.18.11.234", NULL, NULL), 1);
+        1:  104:    ht_insert(ht, "wikipedia.org",   make_record(REC_A, 900, "208.80.154.224", NULL, NULL, NULL), 1);
+        1:  105:    ht_insert(ht, "amazon.com",      make_record(REC_A, 300, "205.251.242.103", "52.94.225.248", NULL, NULL), 1);
+        1:  106:    ht_insert(ht, "netflix.com",     make_record(REC_A, 120, "52.6.68.24", "34.210.255.1", NULL, NULL), 1);
+        1:  107:    ht_insert(ht, "mail.google.com", make_record(REC_MX, 300, "64.233.184.27", NULL, NULL, NULL), 1);
+        1:  108:    ht_insert(ht, "ns1.google.com",  make_record(REC_NS, 3600, "216.239.32.10", NULL, NULL, NULL), 1);
+        -:  109:
+        1:  110:    ht_insert(ht, "cdn.example.com", make_record(REC_A, 60,
+        -:  111:              "23.1.10.10", "23.1.10.11", "23.1.10.12", "23.1.10.13"), 1);
+        -:  112:
+        1:  113:    ht_insert(ht, "intranet.company.local",  make_record(REC_A, 3600, "10.0.1.10", NULL, NULL, NULL), 1);
+        1:  114:    ht_insert(ht, "fileserver.company.local",make_record(REC_A, 3600, "10.0.1.20", NULL, NULL, NULL), 1);
+        1:  115:    ht_insert(ht, "mail.company.local",      make_record(REC_MX, 3600, "10.0.1.30", NULL, NULL, NULL), 1);
+        1:  116:    ht_insert(ht, "vpn.company.local",       make_record(REC_A, 1800, "10.0.1.40", NULL, NULL, NULL), 1);
+        -:  117:
+        1:  118:    DNSRecord txt = make_record(REC_TXT, 3600, "v=spf1 include:_spf.google.com ~all", NULL, NULL, NULL);
+        1:  119:    ht_insert(ht, "spf.example.com", txt, 1);
+        -:  120:
+        1:  121:    printf("[SEED] %d real-world style records loaded into the authoritative "
+        1:  122:           "zone table.\n", (*ht)->count);
+        1:  123:    log_message(LOG_INFO, "Seeded demo records, table now has %d entries", (*ht)->count);
+        1:  124:}
+        -:  125:
+        4:  126:void bulk_generate_records(HashTable **ht, int count) {
+        -:  127:    char domain[MAX_DOMAIN_LEN];
+      854:  128:    for (int i = 0; i < count; i++) {
+      850:  129:        snprintf(domain, sizeof(domain), "host%d.loadtest.net", i);
+        -:  130:        char ip[MAX_IP_LEN];
+      850:  131:        snprintf(ip, sizeof(ip), "10.%d.%d.%d", (i / 65536) % 256, (i / 256) % 256, i % 256);
+      850:  132:        DNSRecord r = make_record(REC_A, DEFAULT_TTL_SECONDS, ip, NULL, NULL, NULL);
+      850:  133:        ht_insert(ht, domain, r, 1);
+        -:  134:    }
+        4:  135:    printf("[BULK] Generated and inserted %d synthetic records "
+        -:  136:           "(simulating large-scale network environment).\n", count);
+        4:  137:    log_message(LOG_INFO, "Bulk-generated %d synthetic records", count);
+        4:  138:}
+        -:  139:
+        1:  140:void batch_resolve_demo(HashTable **ht, DNSCache *cache) {
+        1:  141:    const char *demo_domains[] = {
+        -:  142:        "google.com", "www.google.com", "github.com", "cloudflare.com",
+        -:  143:        "anthropic.com", "cdn.example.com", "cdn.example.com",
+        -:  144:        "cdn.example.com", "intranet.company.local", "no-such-domain.tld",
+        -:  145:        "google.com" /* second time => should be a cache hit */
+        -:  146:    };
+        1:  147:    int n = (int)(sizeof(demo_domains) / sizeof(demo_domains[0]));
+        1:  148:    printf("\n[DEMO] Resolving %d real-world-style domains in sequence...\n", n);
+       12:  149:    for (int i = 0; i < n; i++) {
+       11:  150:        resolve_domain(ht, cache, demo_domains[i], 0);
+        -:  151:    }
+        1:  152:    printf("\n[DEMO] Notice google.com's second lookup was a CACHE HIT, and\n");
+        1:  153:    printf("       cdn.example.com rotated through different IPs - this is\n");
+        1:  154:    printf("       exactly how CDN load balancing and resolver caching work\n");
+        1:  155:    printf("       in real infrastructure (Cloudflare / Google DNS / BIND).\n");
+        1:  156:}
+        -:  157:
+        2:  158:void run_benchmark(HashTable *ht, int n) {
+        2:  159:    if (ht->count == 0) {
+        1:  160:        printf("Table is empty - load or seed some records before benchmarking.\n");
+        1:  161:        return;
+        -:  162:    }
+        -:  163:
+        1:  164:    char **keys = (char **)malloc(sizeof(char *) * (size_t)ht->count);
+        1:  165:    if (!keys) {
+    #####:  166:        fprintf(stderr, "FATAL: out of memory while allocating benchmark key array\n");
+    #####:  167:        log_message(LOG_ERROR, "run_benchmark: malloc failed for %d keys", ht->count);
+    #####:  168:        exit(1);
+        -:  169:    }
+        1:  170:    int k = 0;
+      257:  171:    for (int i = 0; i < ht->capacity; i++) {
+      256:  172:        HashNode *node = ht->buckets[i];
+      356:  173:        while (node) {
+      100:  174:            keys[k++] = node->key;
+      100:  175:            node = node->next;
+        -:  176:        }
+        -:  177:    }
+        -:  178:
+        -:  179:    struct timespec t_start, t_end;
+        1:  180:    clock_gettime(CLOCK_MONOTONIC, &t_start);
+        -:  181:
+        1:  182:    volatile long dummy = 0;
+      501:  183:    for (int i = 0; i < n; i++) {
+      500:  184:        int idx = rand() % k;
+      500:  185:        DNSRecord *r = ht_lookup(ht, keys[idx], NULL);
+      500:  186:        if (r) dummy += r->ip_count;
+        -:  187:    }
+        -:  188:
+        1:  189:    clock_gettime(CLOCK_MONOTONIC, &t_end);
+        1:  190:    double total_ms = elapsed_ms_between(t_start, t_end);
+        -:  191:
+        1:  192:    printf("\n----------------------- BENCHMARK RESULTS -----------------------\n");
+        1:  193:    printf("  Records in table         : %d\n", ht->count);
+        1:  194:    printf("  Buckets (capacity)       : %d\n", ht->capacity);
+        1:  195:    printf("  Total lookups performed  : %d\n", n);
+        1:  196:    printf("  Total time               : %.3f ms\n", total_ms);
+        1:  197:    printf("  Average time / lookup    : %.6f ms\n", total_ms / n);
+        1:  198:    printf("  Lookups per second       : %.0f\n", (n / (total_ms / 1000.0)));
+        1:  199:    printf("  (checksum %ld, ignore)\n", dummy);
+        1:  200:    printf("-------------------------------------------------------------------\n");
+        -:  201:
+        1:  202:    log_message(LOG_INFO, "Benchmark: %d lookups in %.3fms (%.0f lookups/sec)",
+        1:  203:                n, total_ms, n / (total_ms / 1000.0));
+        1:  204:    free(keys);
+        -:  205:}

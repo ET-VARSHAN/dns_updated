@@ -1,0 +1,75 @@
+        -:    0:Source:src/logger.c
+        -:    1:/* ============================================================================
+        -:    2: *  MODULE 7: LOGGING MODULE
+        -:    3: *  File: logger.c
+        -:    4: * ==========================================================================*/
+        -:    5:
+        -:    6:#define _POSIX_C_SOURCE 200809L
+        -:    7:#include <stdio.h>
+        -:    8:#include <stdarg.h>
+        -:    9:#include <time.h>
+        -:   10:#include <string.h>
+        -:   11:#include <pthread.h>
+        -:   12:#include "../include/logger.h"
+        -:   13:
+        -:   14:static FILE *g_log_fp = NULL;
+        -:   15:static LogLevel g_min_level = LOG_INFO;
+        -:   16:static int g_initialized = 0;
+        -:   17:static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+        -:   18:
+        -:   19:// cppcheck-suppress staticFunction
+       14:   20:const char *log_level_name(LogLevel level) {
+       14:   21:    switch (level) {
+        2:   22:        case LOG_DEBUG: return "DEBUG";
+        4:   23:        case LOG_INFO:  return "INFO";
+        3:   24:        case LOG_WARN:  return "WARN";
+        4:   25:        case LOG_ERROR: return "ERROR";
+        1:   26:        default:        return "?????";
+        -:   27:    }
+        -:   28:}
+        -:   29:
+        2:   30:void log_init(const char *filename, LogLevel min_level) {
+        2:   31:    g_min_level = min_level;
+        2:   32:    g_log_fp = fopen(filename, "a");
+        2:   33:    if (!g_log_fp) {
+        1:   34:        fprintf(stderr, "[logger] WARNING: could not open log file '%s', "
+        -:   35:                "logging to stderr only\n", filename);
+        -:   36:    }
+        2:   37:    g_initialized = 1;
+        2:   38:    log_message(LOG_INFO, "===== Logging session started =====");
+        2:   39:}
+        -:   40:
+    20101:   41:void log_message(LogLevel level, const char *fmt, ...) {
+    20101:   42:    if (!g_initialized || level < g_min_level) return;
+        -:   43:
+        7:   44:    time_t now = time(NULL);
+        -:   45:    char timebuf[32];
+        -:   46:    struct tm tm_info_buf;
+        7:   47:    struct tm *tm_info = localtime_r(&now, &tm_info_buf);
+        7:   48:    strftime(timebuf, sizeof(timebuf), "%Y-%m-%d %H:%M:%S", tm_info);
+        -:   49:
+        -:   50:    char msgbuf[512];
+        -:   51:    va_list args;
+        7:   52:    va_start(args, fmt);
+        7:   53:    vsnprintf(msgbuf, sizeof(msgbuf), fmt, args);
+        7:   54:    va_end(args);
+        -:   55:
+        7:   56:    pthread_mutex_lock(&g_log_mutex);
+        7:   57:    if (g_log_fp) {
+        6:   58:        fprintf(g_log_fp, "[%s] [%-5s] %s\n", timebuf, log_level_name(level), msgbuf);
+        6:   59:        fflush(g_log_fp);
+        -:   60:    }
+        7:   61:    if (level >= LOG_WARN) {
+        3:   62:        fprintf(stderr, "[%s] [%-5s] %s\n", timebuf, log_level_name(level), msgbuf);
+        -:   63:    }
+        7:   64:    pthread_mutex_unlock(&g_log_mutex);
+        -:   65:}
+        -:   66:
+        3:   67:void log_close(void) {
+        3:   68:    if (g_log_fp) {
+        1:   69:        log_message(LOG_INFO, "===== Logging session ended =====");
+        1:   70:        fclose(g_log_fp);
+        1:   71:        g_log_fp = NULL;
+        -:   72:    }
+        3:   73:    g_initialized = 0;
+        3:   74:}

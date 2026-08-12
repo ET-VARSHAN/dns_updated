@@ -1,0 +1,160 @@
+        -:    0:Source:src/concurrency.c
+        -:    1:/* ============================================================================
+        -:    2: *  MODULE 11: CONCURRENCY MODULE
+        -:    3: *  File: concurrency.c
+        -:    4: *
+        -:    5: *  Multi-threaded, read-only benchmark built on top of Module 3 (Hash
+        -:    6: *  Table) and Module 5 (DNS Cache). Every worker thread calls the same
+        -:    7: *  public ht_lookup() / cache_get() / cache_put() functions any other
+        -:    8: *  caller would use - the thread-safety comes entirely from the mutexes
+        -:    9: *  those two modules already own internally, not from anything in this
+        -:   10: *  file. This module is only responsible for: taking a stable snapshot of
+        -:   11: *  the keys to query, spawning/joining the worker threads, and reporting
+        -:   12: *  aggregate + per-thread timing.
+        -:   13: * ==========================================================================*/
+        -:   14:
+        -:   15:#include <stdio.h>
+        -:   16:#include <stdlib.h>
+        -:   17:#include <time.h>
+        -:   18:#include <pthread.h>
+        -:   19:#include "../include/concurrency.h"
+        -:   20:#include "../include/dns_types.h"
+        -:   21:#include "../include/logger.h"
+        -:   22:
+        -:   23:/* --------------------------- WORKER ARGUMENTS ------------------------------ */
+        -:   24:
+        -:   25:typedef struct BenchWorkerArgs {
+        -:   26:    HashTable   *ht;
+        -:   27:    DNSCache    *cache;
+        -:   28:    char       **keys;
+        -:   29:    int          key_count;
+        -:   30:    int          lookups;
+        -:   31:    unsigned int seed;
+        -:   32:    long         hits;          /* results, filled in by the worker         */
+        -:   33:    double       elapsed_ms;
+        -:   34:} BenchWorkerArgs;
+        -:   35:
+        -:   36:/* --------------------------- WORKER FUNCTION ------------------------------- */
+        -:   37:
+        4:   38:static void *bench_worker(void *arg) {
+        4:   39:    BenchWorkerArgs *a = (BenchWorkerArgs *)arg;
+        4:   40:    unsigned int rng_state = a->seed;
+        4:   41:    long local_hits = 0;
+        -:   42:
+        -:   43:    struct timespec t_start, t_end;
+        4:   44:    clock_gettime(CLOCK_MONOTONIC, &t_start);
+        -:   45:
+     1204:   46:    for (int i = 0; i < a->lookups; i++) {
+        -:   47:        /* rand_r() is the thread-safe, re-entrant form of rand() - each
+        -:   48:         * worker keeps its own rng_state so threads never share/race on
+        -:   49:         * libc's global rand() state.                                    */
+     1200:   50:        int idx = rand_r(&rng_state) % a->key_count;
+     1200:   51:        const char *domain = a->keys[idx];
+        -:   52:
+     1200:   53:        DNSRecord *rec = cache_get(a->cache, domain);
+     1200:   54:        if (!rec) {
+     1158:   55:            rec = ht_lookup(a->ht, domain, NULL);
+     1158:   56:            if (rec) {
+     1158:   57:                cache_put(a->cache, domain, *rec, rec->ttl);
+        -:   58:            }
+        -:   59:        }
+     1200:   60:        if (rec) local_hits++;
+        -:   61:    }
+        -:   62:
+        4:   63:    clock_gettime(CLOCK_MONOTONIC, &t_end);
+        4:   64:    a->hits = local_hits;
+        4:   65:    a->elapsed_ms = elapsed_ms_between(t_start, t_end);
+        4:   66:    return NULL;
+        -:   67:}
+        -:   68:
+        -:   69:/* ----------------------------- PUBLIC ENTRY -------------------------------- */
+        -:   70:
+        1:   71:void run_concurrent_benchmark(HashTable *ht, DNSCache *cache, int num_threads, int lookups_per_thread) {
+        1:   72:    if (ht->count == 0) {
+    #####:   73:        printf("Table is empty - load or seed some records before benchmarking.\n");
+    #####:   74:        return;
+        -:   75:    }
+       1*:   76:    if (num_threads < 1) num_threads = DEFAULT_THREAD_COUNT;
+       1*:   77:    if (num_threads > MAX_THREAD_COUNT) num_threads = MAX_THREAD_COUNT;
+       1*:   78:    if (lookups_per_thread <= 0) lookups_per_thread = BENCHMARK_DEFAULT_N / num_threads;
+        -:   79:
+        -:   80:    /* Snapshot the current keys once, single-threaded, before spawning
+        -:   81:     * workers - the workers themselves only ever read this array.        */
+        1:   82:    char **keys = (char **)malloc(sizeof(char *) * (size_t)ht->count);
+        1:   83:    if (!keys) {
+    #####:   84:        fprintf(stderr, "FATAL: out of memory while allocating benchmark key array\n");
+    #####:   85:        log_message(LOG_ERROR, "run_concurrent_benchmark: malloc failed for %d keys", ht->count);
+    #####:   86:        exit(1);
+        -:   87:    }
+        1:   88:    int k = 0;
+      513:   89:    for (int i = 0; i < ht->capacity; i++) {
+      512:   90:        HashNode *node = ht->buckets[i];
+      712:   91:        while (node) {
+      200:   92:            keys[k++] = node->key;
+      200:   93:            node = node->next;
+        -:   94:        }
+        -:   95:    }
+        -:   96:
+        1:   97:    pthread_t *threads = (pthread_t *)malloc(sizeof(pthread_t) * (size_t)num_threads);
+        1:   98:    BenchWorkerArgs *args = (BenchWorkerArgs *)malloc(sizeof(BenchWorkerArgs) * (size_t)num_threads);
+        1:   99:    if (!threads || !args) {
+    #####:  100:        fprintf(stderr, "FATAL: out of memory allocating thread bookkeeping\n");
+    #####:  101:        log_message(LOG_ERROR, "run_concurrent_benchmark: malloc failed for thread arrays");
+    #####:  102:        free(keys); free(threads); free(args);
+    #####:  103:        exit(1);
+        -:  104:    }
+        -:  105:
+        -:  106:    struct timespec wall_start, wall_end;
+        1:  107:    clock_gettime(CLOCK_MONOTONIC, &wall_start);
+        -:  108:
+        5:  109:    for (int t = 0; t < num_threads; t++) {
+        4:  110:        args[t].ht = ht;
+        4:  111:        args[t].cache = cache;
+        4:  112:        args[t].keys = keys;
+        4:  113:        args[t].key_count = k;
+        4:  114:        args[t].lookups = lookups_per_thread;
+        4:  115:        args[t].seed = (unsigned int)time(NULL) ^ ((unsigned int)t * 2654435761u + 1u);
+        4:  116:        args[t].hits = 0;
+        4:  117:        args[t].elapsed_ms = 0.0;
+        4:  118:        int rc = pthread_create(&threads[t], NULL, bench_worker, &args[t]);
+        4:  119:        if (rc != 0) {
+    #####:  120:            fprintf(stderr, "FATAL: pthread_create failed for worker %d (rc=%d)\n", t, rc);
+    #####:  121:            log_message(LOG_ERROR, "run_concurrent_benchmark: pthread_create failed (rc=%d)", rc);
+    #####:  122:            exit(1);
+        -:  123:        }
+        -:  124:    }
+        -:  125:
+        1:  126:    long total_hits = 0;
+        5:  127:    for (int t = 0; t < num_threads; t++) {
+        4:  128:        pthread_join(threads[t], NULL);
+        4:  129:        total_hits += args[t].hits;
+        -:  130:    }
+        -:  131:
+        1:  132:    clock_gettime(CLOCK_MONOTONIC, &wall_end);
+        1:  133:    double wall_ms = elapsed_ms_between(wall_start, wall_end);
+        1:  134:    int total_lookups = num_threads * lookups_per_thread;
+        -:  135:
+        1:  136:    printf("\n----------------- CONCURRENT BENCHMARK RESULTS -------------------\n");
+        1:  137:    printf("  Records in table         : %d\n", ht->count);
+        1:  138:    printf("  Worker threads           : %d\n", num_threads);
+        1:  139:    printf("  Lookups per thread       : %d\n", lookups_per_thread);
+        1:  140:    printf("  Total lookups performed  : %d\n", total_lookups);
+        1:  141:    printf("  Total hits (cache+table) : %ld\n", total_hits);
+        1:  142:    printf("  Wall-clock time          : %.3f ms\n", wall_ms);
+        1:  143:    printf("  Aggregate lookups/sec    : %.0f\n", total_lookups / (wall_ms / 1000.0));
+        5:  144:    for (int t = 0; t < num_threads; t++) {
+        4:  145:        printf("    Thread %2d: %d lookups in %.3f ms (%.0f/sec)\n",
+        4:  146:               t, lookups_per_thread, args[t].elapsed_ms,
+        4:  147:               lookups_per_thread / (args[t].elapsed_ms / 1000.0));
+        -:  148:    }
+        1:  149:    printf("---------------------------------------------------------------------\n");
+        -:  150:
+        1:  151:    log_message(LOG_INFO, "Concurrent benchmark: %d threads x %d lookups = %d total in "
+        -:  152:                "%.3fms (%.0f lookups/sec aggregate)",
+        -:  153:                num_threads, lookups_per_thread, total_lookups,
+        1:  154:                wall_ms, total_lookups / (wall_ms / 1000.0));
+        -:  155:
+        1:  156:    free(threads);
+        1:  157:    free(args);
+        1:  158:    free(keys);
+        -:  159:}

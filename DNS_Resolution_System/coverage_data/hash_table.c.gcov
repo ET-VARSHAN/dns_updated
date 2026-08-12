@@ -1,0 +1,285 @@
+        -:    0:Source:src/hash_table.c
+        -:    1:/* ============================================================================
+        -:    2: *  MODULE 3: HASH TABLE MODULE
+        -:    3: *  File: hash_table.c
+        -:    4: *
+        -:    5: *  Implements the djb2/FNV-1a hashing, dynamic table creation, insert with
+        -:    6: *  auto-resize, O(1) amortized lookup, and delete. Collision *reporting*
+        -:    7: *  lives in Module 4 (collision_handling.c) - this file only owns the
+        -:    8: *  mechanics of storing and retrieving records.
+        -:    9: * ==========================================================================*/
+        -:   10:
+        -:   11:/* Needed so glibc exposes PTHREAD_MUTEX_RECURSIVE and pthread_mutexattr_settype()
+        -:   12: * even when compiling in strict ISO mode (-std=c11 without GNU extensions). */
+        -:   13:#define _POSIX_C_SOURCE 200809L
+        -:   14:
+        -:   15:#include <stdio.h>
+        -:   16:#include <stdlib.h>
+        -:   17:#include <string.h>
+        -:   18:#include <pthread.h>
+        -:   19:#include "../include/hash_table.h"
+        -:   20:#include "../include/logger.h"
+        -:   21:
+        -:   22:/* ------------------------------ THREAD SAFETY ------------------------------
+        -:   23: *
+        -:   24: *  A single process-wide RECURSIVE mutex guards every HashTable instance.
+        -:   25: *  It must be recursive because ht_insert() can internally call ht_resize(),
+        -:   26: *  which itself calls ht_insert() again (on the *new* table) while
+        -:   27: *  rehashing every existing node - a non-recursive mutex would deadlock
+        -:   28: *  the very thread that already holds the lock.
+        -:   29: *
+        -:   30: *  A single global lock (rather than one mutex per HashTable) keeps the
+        -:   31: *  design simple and avoids a mutex-lifetime problem: ht_resize() frees the
+        -:   32: *  old HashTable object and replaces it with a new one, so a mutex embedded
+        -:   33: *  inside the struct itself would be destroyed out from under a caller
+        -:   34: *  still holding it. Since this project only ever has one authoritative
+        -:   35: *  zone table live at a time, a single global lock introduces no real
+        -:   36: *  contention beyond what genuine correctness requires.
+        -:   37: * ---------------------------------------------------------------------------*/
+        -:   38:
+        -:   39:static pthread_mutex_t g_ht_mutex;
+        -:   40:static pthread_once_t  g_ht_mutex_once = PTHREAD_ONCE_INIT;
+        -:   41:
+        2:   42:static void ht_mutex_init(void) {
+        -:   43:    pthread_mutexattr_t attr;
+        2:   44:    pthread_mutexattr_init(&attr);
+        2:   45:    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        2:   46:    pthread_mutex_init(&g_ht_mutex, &attr);
+        2:   47:    pthread_mutexattr_destroy(&attr);
+        2:   48:}
+        -:   49:
+    14499:   50:static void ht_lock(void) {
+    14499:   51:    pthread_once(&g_ht_mutex_once, ht_mutex_init);
+    14499:   52:    pthread_mutex_lock(&g_ht_mutex);
+    14499:   53:}
+        -:   54:
+    14499:   55:static void ht_unlock(void) {
+    14499:   56:    pthread_mutex_unlock(&g_ht_mutex);
+    14499:   57:}
+        -:   58:
+        -:   59:/* ------------------------------- HASHING ---------------------------------- */
+        -:   60:
+        -:   61:/* Primary hash: djb2 - fast, well distributed for short ASCII strings such
+        -:   62: * as domain names.                                                        */
+    20428:   63:unsigned long djb2_hash(const char *str) {
+    20428:   64:    unsigned long hash = 5381;
+        -:   65:    int c;
+   375938:   66:    while ((c = (unsigned char)*str++)) {
+   355510:   67:        hash = ((hash << 5) + hash) + (unsigned long)c; /* hash * 33 + c */
+        -:   68:    }
+    20428:   69:    return hash;
+        -:   70:}
+        -:   71:
+        -:   72:/* Secondary hash: FNV-1a - used for diagnostics / distribution comparison
+        -:   73: * in the statistics screen, demonstrating hash quality.                   */
+        1:   74:unsigned long fnv1a_hash(const char *str) {
+        1:   75:    unsigned long hash = 2166136261UL;
+        -:   76:    int c;
+       20:   77:    while ((c = (unsigned char)*str++)) {
+       19:   78:        hash ^= (unsigned long)c;
+       19:   79:        hash *= 16777619UL;
+        -:   80:    }
+        1:   81:    return hash;
+        -:   82:}
+        -:   83:
+        -:   84:// cppcheck-suppress staticFunction
+    14499:   85:int hash_to_index(const char *key, int capacity) {
+    14499:   86:    unsigned long h = djb2_hash(key);
+    14499:   87:    return (int)(h & (unsigned long)(capacity - 1)); /* capacity is pow2 */
+        -:   88:}
+        -:   89:
+        -:   90:/* --------------------------- CREATE / DESTROY ------------------------------ */
+        -:   91:
+       57:   92:HashTable *ht_create(int capacity) {
+       57:   93:    HashTable *ht = (HashTable *)malloc(sizeof(HashTable));
+      57*:   94:    if (!ht) { fprintf(stderr, "FATAL: out of memory creating table\n"); exit(1); }
+       57:   95:    ht->buckets = (HashNode **)calloc((size_t)capacity, sizeof(HashNode *));
+      57*:   96:    if (!ht->buckets) { fprintf(stderr, "FATAL: out of memory creating buckets\n"); exit(1); }
+       57:   97:    ht->capacity = capacity;
+       57:   98:    ht->count = 0;
+       57:   99:    ht->total_collisions = 0;
+       57:  100:    ht->total_insertions = 0;
+       57:  101:    ht->total_lookups = 0;
+       57:  102:    ht->lookup_probes = 0;
+       57:  103:    return ht;
+        -:  104:}
+        -:  105:
+       22:  106:void ht_free(HashTable *ht) {
+      22*:  107:    if (!ht) return;
+     4758:  108:    for (int i = 0; i < ht->capacity; i++) {
+     4736:  109:        HashNode *node = ht->buckets[i];
+     6616:  110:        while (node) {
+     1880:  111:            HashNode *tmp = node;
+     1880:  112:            node = node->next;
+     1880:  113:            free(tmp);
+        -:  114:        }
+        -:  115:    }
+       22:  116:    free(ht->buckets);
+       22:  117:    free(ht);
+        -:  118:}
+        -:  119:
+        -:  120:/* ------------------------------- INSERT ------------------------------------
+        -:  121: *
+        -:  122: *  NOTE: takes HashTable** (pointer to the caller's table pointer) because
+        -:  123: *  a resize may replace the underlying HashTable object entirely (the old
+        -:  124: *  one is freed and a new, larger one takes its place). Every caller up
+        -:  125: *  the chain must therefore also hold/propagate a pointer-to-pointer, or
+        -:  126: *  the caller would be left holding a dangling pointer to freed memory
+        -:  127: *  after a resize - a classic use-after-free bug this design avoids.
+        -:  128: * ---------------------------------------------------------------------------*/
+        -:  129:
+    10206:  130:int ht_insert(HashTable **ht_ptr, const char *domain, DNSRecord record, int allow_resize) {
+   10206*:  131:    if (!ht_ptr || !*ht_ptr || !domain) return 0;
+        -:  132:
+    10206:  133:    ht_lock();
+    10206:  134:    HashTable *ht = *ht_ptr;
+        -:  135:
+        -:  136:    char key[MAX_DOMAIN_LEN];
+    10206:  137:    strncpy(key, domain, MAX_DOMAIN_LEN - 1);
+    10206:  138:    key[MAX_DOMAIN_LEN - 1] = '\0';
+    10206:  139:    to_lowercase(key);
+        -:  140:
+    10206:  141:    int idx = hash_to_index(key, ht->capacity);
+        -:  142:
+        -:  143:    /* Check whether the key already exists -> update in place */
+    10206:  144:    HashNode *cur = ht->buckets[idx];
+   211060:  145:    while (cur) {
+   203356:  146:        if (strcmp(cur->key, key) == 0) {
+     2502:  147:            cur->record = record;
+     2502:  148:            memcpy(cur->record.domain, key, MAX_DOMAIN_LEN - 1);
+     2502:  149:            cur->record.domain[MAX_DOMAIN_LEN - 1] = '\0';
+     2502:  150:            log_message(LOG_DEBUG, "Updated existing record for '%s'", key);
+     2502:  151:            ht_unlock();
+     2502:  152:            return 1; /* updated existing record */
+        -:  153:        }
+   200854:  154:        cur = cur->next;
+        -:  155:    }
+        -:  156:
+        -:  157:    /* Not found -> create a new node and chain it at the bucket head */
+     7704:  158:    HashNode *node = (HashNode *)malloc(sizeof(HashNode));
+    7704*:  159:    if (!node) { fprintf(stderr, "FATAL: out of memory inserting node\n"); exit(1); }
+     7704:  160:    strncpy(node->key, key, MAX_DOMAIN_LEN - 1);
+     7704:  161:    node->key[MAX_DOMAIN_LEN - 1] = '\0';
+     7704:  162:    node->record = record;
+     7704:  163:    memcpy(node->record.domain, key, MAX_DOMAIN_LEN - 1);
+     7704:  164:    node->record.domain[MAX_DOMAIN_LEN - 1] = '\0';
+        -:  165:
+     7704:  166:    if (ht->buckets[idx] != NULL) {
+     3469:  167:        ht->total_collisions++;      /* bucket already occupied -> collision */
+     3469:  168:        log_message(LOG_DEBUG, "Collision at bucket %d while inserting '%s'", idx, key);
+        -:  169:    }
+     7704:  170:    node->next = ht->buckets[idx];
+     7704:  171:    ht->buckets[idx] = node;
+        -:  172:
+     7704:  173:    ht->count++;
+     7704:  174:    ht->total_insertions++;
+     7704:  175:    log_message(LOG_INFO, "Inserted record '%s' (type=%s)", key, record_type_name(record.type));
+        -:  176:
+     7704:  177:    if (allow_resize) {
+     1882:  178:        double load_factor = (double)ht->count / (double)ht->capacity;
+     1882:  179:        if (load_factor > MAX_LOAD_FACTOR) {
+       34:  180:            ht_resize(ht_ptr, ht->capacity * 2);
+        -:  181:        }
+        -:  182:    }
+     7704:  183:    ht_unlock();
+     7704:  184:    return 1;
+        -:  185:}
+        -:  186:
+        -:  187:/* ------------------------------- RESIZE ------------------------------------
+        -:  188: *  PRECONDITION: must only be called while the caller already holds
+        -:  189: *  g_ht_mutex (currently true of its one call site inside ht_insert()).
+        -:  190: *  Because the mutex is recursive, the nested ht_insert() calls used to
+        -:  191: *  rehash every node below are safe and will not deadlock.
+        -:  192: * ---------------------------------------------------------------------------*/
+        -:  193:
+        -:  194:// cppcheck-suppress staticFunction
+       34:  195:void ht_resize(HashTable **ht_ptr, int new_capacity) {
+       34:  196:    HashTable *old_ht = *ht_ptr;
+      34*:  197:    if (new_capacity < INITIAL_TABLE_SIZE) new_capacity = INITIAL_TABLE_SIZE;
+        -:  198:
+       34:  199:    printf("   [SYSTEM] Load factor threshold crossed -> rehashing table "
+        -:  200:           "(%d -> %d buckets)...\n", old_ht->capacity, new_capacity);
+       34:  201:    log_message(LOG_WARN, "Rehashing table: %d -> %d buckets", old_ht->capacity, new_capacity);
+        -:  202:
+       34:  203:    HashTable *new_ht = ht_create(new_capacity);
+        -:  204:
+     4418:  205:    for (int i = 0; i < old_ht->capacity; i++) {
+     4384:  206:        HashNode *node = old_ht->buckets[i];
+     7706:  207:        while (node) {
+     3322:  208:            HashNode *next = node->next;
+        -:  209:            /* Re-insert into the new table without triggering nested resize */
+     3322:  210:            ht_insert(&new_ht, node->key, node->record, 0);
+     3322:  211:            free(node);
+     3322:  212:            node = next;
+        -:  213:        }
+        -:  214:    }
+        -:  215:
+        -:  216:    /* Preserve cumulative stats across the resize event */
+       34:  217:    new_ht->total_insertions = old_ht->total_insertions;
+       34:  218:    new_ht->total_lookups    = old_ht->total_lookups;
+       34:  219:    new_ht->lookup_probes    = old_ht->lookup_probes;
+        -:  220:
+       34:  221:    free(old_ht->buckets);
+       34:  222:    free(old_ht);
+       34:  223:    *ht_ptr = new_ht;
+       34:  224:}
+        -:  225:
+        -:  226:/* ------------------------------- LOOKUP ------------------------------------ */
+        -:  227:
+     1790:  228:DNSRecord *ht_lookup(HashTable *ht, const char *domain, int *probes_out) {
+        -:  229:    char key[MAX_DOMAIN_LEN];
+     1790:  230:    strncpy(key, domain, MAX_DOMAIN_LEN - 1);
+     1790:  231:    key[MAX_DOMAIN_LEN - 1] = '\0';
+     1790:  232:    to_lowercase(key);
+        -:  233:
+     1790:  234:    ht_lock();
+     1790:  235:    int idx = hash_to_index(key, ht->capacity);
+     1790:  236:    HashNode *cur = ht->buckets[idx];
+     1790:  237:    int probes = 0;
+        -:  238:
+     1790:  239:    ht->total_lookups++;
+     1827:  240:    while (cur) {
+     1821:  241:        probes++;
+     1821:  242:        if (strcmp(cur->key, key) == 0) {
+     1784:  243:            ht->lookup_probes += probes;
+     1784:  244:            if (probes_out) *probes_out = probes;
+     1784:  245:            ht_unlock();
+     1784:  246:            return &cur->record;
+        -:  247:        }
+       37:  248:        cur = cur->next;
+        -:  249:    }
+        6:  250:    ht->lookup_probes += probes;
+        6:  251:    if (probes_out) *probes_out = probes;
+        6:  252:    ht_unlock();
+        6:  253:    return NULL;
+        -:  254:}
+        -:  255:
+        -:  256:/* ------------------------------- DELETE ------------------------------------ */
+        -:  257:
+     2503:  258:int ht_delete(HashTable *ht, const char *domain) {
+        -:  259:    char key[MAX_DOMAIN_LEN];
+     2503:  260:    strncpy(key, domain, MAX_DOMAIN_LEN - 1);
+     2503:  261:    key[MAX_DOMAIN_LEN - 1] = '\0';
+     2503:  262:    to_lowercase(key);
+        -:  263:
+     2503:  264:    ht_lock();
+     2503:  265:    int idx = hash_to_index(key, ht->capacity);
+     2503:  266:    HashNode *cur = ht->buckets[idx];
+     2503:  267:    HashNode *prev = NULL;
+        -:  268:
+   202154:  269:    while (cur) {
+   202153:  270:        if (strcmp(cur->key, key) == 0) {
+     2502:  271:            if (prev) prev->next = cur->next;
+       18:  272:            else ht->buckets[idx] = cur->next;
+     2502:  273:            free(cur);
+     2502:  274:            ht->count--;
+     2502:  275:            log_message(LOG_INFO, "Deleted record '%s'", key);
+     2502:  276:            ht_unlock();
+     2502:  277:            return 1;
+        -:  278:        }
+   199651:  279:        prev = cur;
+   199651:  280:        cur = cur->next;
+        -:  281:    }
+        1:  282:    ht_unlock();
+        1:  283:    return 0;
+        -:  284:}
